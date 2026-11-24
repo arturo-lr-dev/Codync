@@ -2493,5 +2493,11 @@
   "Threads work in the project itself": "I thread lavorano nel progetto stesso",
   "A thread gets its own worktree when another thread works in the same repository": "Un thread riceve un worktree tutto suo quando un altro thread lavora nello stesso repository",
   "Every thread works in a worktree of its own; your checkout is never touched": "Ogni thread lavora in un worktree tutto suo; il tuo checkout non viene mai toccato",
-  "Its chat, routines and files live here.": "Qui vivono la sua chat, le sue routine e i suoi file."
+  "Its chat, routines and files live here.": "Qui vivono la sua chat, le sue routine e i suoi file.",
+  "Coding agents": "Agenti di codice",
+  "Bots and other coding agents message these sessions at their address; each reads its mail itself.": "I bot e gli altri agenti di codice scrivono a queste sessioni al loro indirizzo; ognuna legge la propria posta da sé.",
+  "Checks its mail": "Controlla la posta",
+  "Idle": "Inattiva",
+  "Older sessions: {count}": "Sessioni meno recenti: {count}",
+  "More sessions: {count}": "Altre sessioni: {count}"
 }

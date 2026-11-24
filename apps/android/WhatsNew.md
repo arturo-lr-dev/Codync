@@ -20,7 +20,9 @@ else a generic "Bug fixes and improvements" line. Delete old sections.
 - 在 Bot 列表長按刪除 Bot 或群組聊天，確認後會真的刪掉。
 - 選 agent 時一起選登入設定檔：Bot 設定和 fallback 的 agent 清單裡，每個 agent 依登入設定檔各列一次，清單最後可以新增登入設定檔；原本獨立的「登入設定檔」列已移除。
 - 聊天的輸入框改成上下兩層：上面打字，下面一排是加檔案的 +、Bot 目前的 agent 和模型、麥克風和送出鍵。點模型就能直接換 agent、登入設定檔、模型和推理強度，不必進 Bot 設定。
+- 電腦的 Network 頁面會列出這台電腦的 coding agent session（Claude Code、Codex…）以及是否在執行。
 - 在中國大陸也能收到推播通知了。
+- 電腦的「網路」頁會列出這台電腦上的程式開發代理會話（Claude Code、Codex 等）：標題、位址和是否正在執行。
 
 ### en-US
 - A routine can name a folder: pick one under Folder in the routine editor and each run works there in a thread of its own; without one it runs in the bot's folder.
@@ -35,6 +37,7 @@ else a generic "Bug fixes and improvements" line. Delete old sections.
 - Pick an agent and its login profile in one step: a bot's and each fallback's agent list shows every agent once per login profile and ends with Add login profile. The separate Login profile row is gone.
 - The message box now has two layers: you type on top, and under it are the + for files, the bot's agent and model, the mic and send. Tap the model to switch the agent, login profile, model or effort without opening the bot's settings.
 - Push notifications now reach phones and computers in mainland China.
+- A computer's Network page lists its coding agents' sessions (Claude Code, Codex…) and whether they run.
 
 ## 2.53.0
 ### zh-Hant

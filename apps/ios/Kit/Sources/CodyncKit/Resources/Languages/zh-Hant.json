@@ -2493,5 +2493,11 @@
   "Threads work in the project itself": "thread 直接在專案裡工作",
   "A thread gets its own worktree when another thread works in the same repository": "同一個儲存庫裡已有其他 thread 在工作時，thread 會有自己的 worktree",
   "Every thread works in a worktree of its own; your checkout is never touched": "每個 thread 都在自己的 worktree 裡工作，你的 checkout 永遠不會被動到",
-  "Its chat, routines and files live here.": "它的聊天、例行任務和檔案都在這裡。"
+  "Its chat, routines and files live here.": "它的聊天、例行任務和檔案都在這裡。",
+  "Coding agents": "程式開發代理",
+  "Bots and other coding agents message these sessions at their address; each reads its mail itself.": "Bot 與其他程式開發代理透過位址傳訊息給這些會話；每個會話會自己讀取信件。",
+  "Checks its mail": "自行查看信件",
+  "Idle": "閒置",
+  "Older sessions: {count}": "較早的會話：{count}",
+  "More sessions: {count}": "更多會話：{count}"
 }
