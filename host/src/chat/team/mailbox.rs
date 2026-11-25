@@ -199,7 +199,12 @@ pub(crate) async fn hook(hub: &Hub, kind: AgentKind, id: &str, ask: HookAsk<'_>)
     loop {
         // Registered before looking, so a letter that comes between the two still wakes it.
         let arrived = sessions.arrived.notified();
-        let Some(hooked) = sessions.hook(&hub.store, &key, ask.tier)? else { return Ok(json!({})) };
+        let Some(hooked) = sessions.hook(&hub.store, &key, ask.tier)? else {
+            // Not registered (yet): held for the whole wait, so a push that asks before the
+            // session's first codync call doesn't ask again at once.
+            tokio::time::sleep_until(until).await;
+            return Ok(json!({}));
+        };
         if hooked.raised {
             tracing::info!(kind = kind.as_str(), tier = ?ask.tier, "a session hears of its mail sooner");
             let action = if ask.tier == Tier::Push { SessionAction::Pushes } else { SessionAction::Hooked };
