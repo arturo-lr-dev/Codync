@@ -221,10 +221,19 @@ that was off learns of a removal.
   session on another computer goes as a letter like any other, and the session's answer comes back the same way.
   Kept in memory: after a host restart the session's answer reaches the bot as a new request, and an answer the bot
   hadn't taken yet (it was busy) is lost, its notice already completed.
+- **Push tier** (Claude Code on macOS and Linux): the session's own `codync-host mcp network` (`mcp::push`) waits on
+  `networkHook` (`push`, `waitSecs` up to 50, woken by `arrived`) and, once the session is idle (its registry's
+  `status`), writes the same count-only notice, marked as an automated notice and not the user's words, to the
+  inbox socket and token Claude Code gives its own children (`codync_network::post_to_own_claude_session`): an idle
+  session starts a turn on it. A message written mid-turn didn't reach the turn in testing, so it waits for idle.
+  Claude Code itself frames it as from "another Claude session" with its own rules against escalation. Confirmed
+  (`told`, `push`) only once written. A session is woken at most `WAKES_PER_HOUR` (12) times an hour, so two
+  sessions answering each other can't keep each other working unattended; past that its letters wait for
+  `check_inbox`. Never for a bot's agent (`CODYNC_BOT`). Its tier is `push` from its first wait; a tier only rises.
 - A Codync bot's agent runs with `CODYNC_BOT` set, so a user-scope `codync` server it loads refuses its calls
   (the bot has its team tools).
-- PostHog: `network_session` with `action` (`registered`, `renamed`, `posted`, `read`, `answered`, `asked`, `ask_failed`, `expired`, `dropped`, `hooked`, `told`) and `kind` ([catalog](../reference/analytics-events.md)).
-- Not yet: the turn tier for Cursor (its MCP calls carry no session id), Gemini CLI and Antigravity; the push tier (plugins), showing sessions in the apps
+- PostHog: `network_session` with `action` (`registered`, `renamed`, `posted`, `read`, `answered`, `asked`, `ask_failed`, `expired`, `dropped`, `hooked`, `told`, `pushes`, `pushed`, `wake_limited`) and `kind` ([catalog](../reference/analytics-events.md)).
+- Not yet: the turn tier for Cursor (its MCP calls carry no session id), Gemini CLI and Antigravity; the push tier for pi and opencode (their MCP calls carry no session id: opencode 1.19.5 sends no `_meta` id), Codex (`codex queue` unverified on an idle thread) and Claude Code on Windows, showing sessions in the apps
   (including picking one as a rule's target: today only `setNetworkRules` can name a session), and a setup command:
   [plan](../plans/agent-sessions.md).
 

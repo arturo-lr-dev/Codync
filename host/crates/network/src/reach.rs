@@ -156,24 +156,50 @@ fn claude_socket(dir: &Path, session: &str) -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("Claude Code session {session} isn't running"))
 }
 
+/// Hands `text` to the Claude Code session this process runs in (an MCP server it started), as a
+/// message that starts a turn when it is idle: on the inbox socket and with the token Claude Code
+/// gives its own children (`CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`).
 #[cfg(unix)]
-async fn post_to_claude(dir: &Path, session: &str, text: &str) -> Result<()> {
+pub async fn post_to_own_claude_session(text: &str) -> Result<()> {
+    let socket =
+        std::env::var_os("CLAUDE_CODE_MESSAGING_SOCKET").ok_or_else(|| anyhow!("not inside a Claude Code session"))?;
+    let token = std::env::var("CLAUDE_CODE_MESSAGING_TOKEN").ok();
+    let knocked = write_frame(Path::new(&socket), token.as_deref(), text);
+    tokio::time::timeout(KNOCK_TIMEOUT, knocked).await.context("the session didn't answer in time")?
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unused_async, reason = "the same signature as the Unix version")]
+pub async fn post_to_own_claude_session(_text: &str) -> Result<()> {
+    bail!("reaching Claude Code on Windows isn't supported yet")
+}
+
+/// One user message on a Claude Code inbox socket, after `token` when given.
+#[cfg(unix)]
+async fn write_frame(path: &Path, token: Option<&str>, text: &str) -> Result<()> {
     use tokio::io::AsyncWriteExt;
-    let path = claude_socket(dir, session)?;
-    let mut socket = tokio::net::UnixStream::connect(&path)
-        .await
-        .with_context(|| format!("Claude Code session {session} isn't taking messages"))?;
-    // Started from inside that very session, this node may say so with the session's token, so a
-    // session that skips permission prompts takes the message instead of holding it. Any other
-    // session sees a poster from outside.
-    let own = std::env::var_os("CLAUDE_CODE_MESSAGING_SOCKET").is_some_and(|s| Path::new(&s) == path);
-    if let Some(token) = std::env::var("CLAUDE_CODE_MESSAGING_TOKEN").ok().filter(|_| own) {
+    let mut socket =
+        tokio::net::UnixStream::connect(path).await.context("the Claude Code session isn't taking messages")?;
+    if let Some(token) = token {
         socket.write_all(format!("{}\n", serde_json::json!({"type": "auth", "token": token})).as_bytes()).await?;
     }
     let frame = serde_json::json!({"type": "user", "message": {"role": "user", "content": text}});
     socket.write_all(format!("{frame}\n").as_bytes()).await?;
     socket.shutdown().await?;
     Ok(())
+}
+
+#[cfg(unix)]
+async fn post_to_claude(dir: &Path, session: &str, text: &str) -> Result<()> {
+    let path = claude_socket(dir, session)?;
+    // Started from inside that very session, this node may say so with the session's token, so a
+    // session that skips permission prompts takes the message instead of holding it. Any other
+    // session sees a poster from outside.
+    let own = std::env::var_os("CLAUDE_CODE_MESSAGING_SOCKET").is_some_and(|s| Path::new(&s) == path);
+    let token = std::env::var("CLAUDE_CODE_MESSAGING_TOKEN").ok().filter(|_| own);
+    write_frame(&path, token.as_deref(), text)
+        .await
+        .with_context(|| format!("Claude Code session {session} isn't taking messages"))
 }
 
 // ponytail: Windows sessions take messages on a named pipe with a token; add it with Windows support.
