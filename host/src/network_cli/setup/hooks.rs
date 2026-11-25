@@ -65,32 +65,38 @@ fn with_ours(mut config: Value, command: &str) -> Result<Value> {
         let Some(list) = hooks.entry(event).or_insert_with(|| json!([])).as_array_mut() else {
             bail!("its {event} hooks aren't a list")
         };
-        let group = json!({"hooks": [{"type": "command", "command": command}]});
-        match list.iter_mut().find(|g| is_ours(g)) {
-            Some(old) => *old = group,
-            None => list.push(group),
+        // An older hook of ours gets the new command where it is; the hooks beside it stay.
+        let ours = list
+            .iter_mut()
+            .filter_map(|g| g.get_mut("hooks").and_then(Value::as_array_mut))
+            .flatten()
+            .find(|h| is_ours(h));
+        match ours {
+            Some(hook) => hook["command"] = command.into(),
+            None => list.push(json!({"hooks": [{"type": "command", "command": command}]})),
         }
     }
     Ok(config)
 }
 
-/// Codex's shared file without our groups.
+/// Codex's shared file without our hooks: a group left with none of its own goes too.
 fn without_ours(mut config: Value) -> Value {
     for event in EVENTS {
         if let Some(list) = config.get_mut("hooks").and_then(|h| h.get_mut(event)).and_then(Value::as_array_mut) {
-            list.retain(|g| !is_ours(g));
+            list.retain_mut(|g| {
+                let Some(hooks) = g.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
+                let before = hooks.len();
+                hooks.retain(|h| !is_ours(h));
+                hooks.len() == before || !hooks.is_empty()
+            });
         }
     }
     config
 }
 
-/// A hook group that runs `network hook`.
-fn is_ours(group: &Value) -> bool {
-    group["hooks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|h| h["command"].as_str().is_some_and(|c| c.contains("codync-host") && c.contains("network hook")))
+/// A hook that runs `network hook`.
+fn is_ours(hook: &Value) -> bool {
+    hook["command"].as_str().is_some_and(|c| c.contains("codync-host") && c.contains("network hook"))
 }
 
 /// A file of our own, in Copilot CLI's shape or (Grok) Codex's.

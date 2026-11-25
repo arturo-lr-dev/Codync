@@ -37,3 +37,22 @@ fn files_of_our_own_hold_both_events_in_each_agents_shape() {
     assert_eq!(copilot["hooks"]["Stop"][0]["bash"], "h");
     assert_eq!(own(HookAgent::Grok, "h")["hooks"]["PostToolUse"][0]["hooks"][0]["command"], "h");
 }
+
+#[test]
+fn a_users_hooks_beside_ours_in_one_group_stay() {
+    let mixed = json!({"hooks": {"PostToolUse": [{"matcher": "Bash", "hooks": [
+        {"type": "command", "command": "lint"},
+        {"type": "command", "command": "/old/codync-host network hook codex"},
+    ]}]}});
+    let moved = with_ours(mixed.clone(), "/new/codync-host network hook codex").unwrap();
+    let group = &moved["hooks"]["PostToolUse"][0];
+    assert_eq!(moved["hooks"]["PostToolUse"].as_array().map(Vec::len), Some(1));
+    assert_eq!(group["matcher"], "Bash");
+    assert_eq!(group["hooks"][0]["command"], "lint");
+    assert_eq!(group["hooks"][1]["command"], "/new/codync-host network hook codex");
+    let back = without_ours(moved);
+    assert_eq!(
+        back["hooks"]["PostToolUse"],
+        json!([{"matcher": "Bash", "hooks": [{"type": "command", "command": "lint"}]}])
+    );
+}
