@@ -232,7 +232,7 @@ that was off learns of a removal.
   again until the hour's count frees up, or it reads them with `check_inbox` itself (`wake_limited` once per held letter). Never for a bot's agent (`CODYNC_BOT`). Its tier is `push` from its first wait; a tier only rises.
 - A Codync bot's agent runs with `CODYNC_BOT` set, so a user-scope `codync` server it loads refuses its calls
   (the bot has its team tools).
-- PostHog: `network_session` with `action` (`registered`, `renamed`, `posted`, `read`, `answered`, `asked`, `ask_failed`, `expired`, `dropped`, `hooked`, `told`, `pushes`, `pushed`, `wake_limited`) and `kind` ([catalog](../reference/analytics-events.md)).
+- PostHog: `network_session` with `action` (`registered`, `renamed`, `posted`, `read`, `answered`, `asked`, `ask_failed`, `expired`, `dropped`, `hooked`, `told`, `pushes`, `pushed`, `wake_limited`, `push_failed`) and `kind` ([catalog](../reference/analytics-events.md)).
 - Not yet: the turn tier for Cursor (its MCP calls carry no session id), Gemini CLI and Antigravity; the push tier for pi and opencode (their MCP calls carry no session id: opencode 1.19.5 sends no `_meta` id), Codex (`codex queue` unverified on an idle thread) and Claude Code on Windows, showing sessions in the apps
   (including picking one as a rule's target: today only `setNetworkRules` can name a session), and a setup command:
   [plan](../plans/agent-sessions.md).

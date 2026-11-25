@@ -108,6 +108,8 @@ pub enum SessionAction {
     Pushed,
     /// A letter came but the session was woken too often this hour: it reads it itself.
     WakeLimited,
+    /// Its MCP server couldn't write a notice to it (its inbox socket didn't take it).
+    PushFailed,
 }
 
 pub fn network_session(hub: &Hub, action: SessionAction, kind: codync_network::AgentKind) {
@@ -126,6 +128,7 @@ pub fn network_session(hub: &Hub, action: SessionAction, kind: codync_network::A
         SessionAction::Pushes => "pushes",
         SessionAction::Pushed => "pushed",
         SessionAction::WakeLimited => "wake_limited",
+        SessionAction::PushFailed => "push_failed",
     };
     capture(
         hub,

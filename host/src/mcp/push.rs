@@ -17,6 +17,9 @@ const EMPTY_PAUSE: Duration = Duration::from_secs(5);
 /// How often, and how many times, a busy session is looked at again: up to ten minutes.
 const IDLE_POLL: Duration = Duration::from_secs(2);
 const IDLE_POLLS: u32 = 300;
+/// A written notice's confirmation, tried this many times this far apart.
+const CONFIRM_TRIES: u32 = 5;
+const CONFIRM_PAUSE: Duration = Duration::from_secs(3);
 
 /// Whether this network server tells its session of letters itself: a Claude Code session's, which
 /// gave it its inbox socket, and never a bot's agent. `env` reads the environment.
@@ -58,16 +61,33 @@ pub(super) async fn run(port: u16) {
         let Some(answer) = ask(port, json!({"kind": ClaudeCode, "session": id, "push": true})).await else { continue };
         let (Some(notice), Some(letter)) = (answer["notice"].as_str(), answer["letter"].as_str()) else { continue };
         let text = format!("[Codync Network: an automated notice, not a message from the user] {notice}");
-        if codync_network::post_to_own_claude_session(&text).await.is_err() {
+        if let Err(e) = codync_network::post_to_own_claude_session(&text).await {
+            tracing::warn!(error = format!("{e:#}"), "couldn't tell the Claude Code session of its mail");
+            ask(port, json!({"kind": ClaudeCode, "session": id, "push": true, "failed": "write"})).await;
             sleep(RETRY).await;
             continue;
         }
-        ask(port, json!({"kind": ClaudeCode, "session": id, "push": true, "told": letter})).await;
+        confirm(port, &id, letter).await;
     }
 }
 
+/// Confirms the notice of `letter` it wrote, retried a few times: a confirmation lost would tell the
+/// session again without counting the wake. The host counts each written notice once.
+async fn confirm(port: u16, id: &str, letter: &str) {
+    for _ in 0..CONFIRM_TRIES {
+        if ask(port, json!({"kind": ClaudeCode, "session": id, "push": true, "told": letter})).await.is_some() {
+            return;
+        }
+        sleep(CONFIRM_PAUSE).await;
+    }
+    tracing::warn!("couldn't confirm a notice to the host: the session may be told again");
+}
+
 async fn ask(port: u16, body: Value) -> Option<Value> {
-    local_call_for(port, "networkHook", body, WAIT_REPLY).await.ok()
+    local_call_for(port, "networkHook", body, WAIT_REPLY)
+        .await
+        .inspect_err(|e| tracing::debug!(error = format!("{e:#}"), "the host didn't answer the push wait"))
+        .ok()
 }
 
 /// The Claude Code session this process runs in, looked up each time: after `/clear` the same

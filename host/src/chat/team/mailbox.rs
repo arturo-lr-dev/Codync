@@ -159,13 +159,15 @@ pub(crate) struct HookAsk<'a> {
     /// Who asks: its agent's hook (`Turn`) or the session's own MCP server, which tells it as
     /// letters come (`Push`).
     pub tier: Tier,
+    /// What failed, from a push that couldn't write its notice (`write`).
+    pub failed: Option<&'a str>,
     /// Waits up to this long for a letter when none is new.
     pub wait: Duration,
 }
 
 impl Default for HookAsk<'_> {
     fn default() -> Self {
-        Self { told: None, tier: Tier::Turn, wait: Duration::ZERO }
+        Self { told: None, failed: None, tier: Tier::Turn, wait: Duration::ZERO }
     }
 }
 
@@ -176,6 +178,11 @@ impl Default for HookAsk<'_> {
 pub(crate) async fn hook(hub: &Hub, kind: AgentKind, id: &str, ask: HookAsk<'_>) -> Result<Value> {
     let key = crate::network::sessions::session_key(kind, id);
     let sessions = &hub.network.sessions;
+    // The push couldn't write its notice (the session's socket didn't take it): counted, never retold here.
+    if ask.failed.is_some() {
+        crate::analytics::network_session(hub, SessionAction::PushFailed, kind);
+        return Ok(json!({}));
+    }
     if let Some(letter) = ask.told {
         let saved = sessions.told(&hub.store, &key, letter)?;
         // A push confirms once per notice it wrote: that wake counts even when a newer letter or a
