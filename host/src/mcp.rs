@@ -9,10 +9,14 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
+mod push;
 mod remote;
 pub use remote::serve_remote;
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// A call that may wait for a session's mail, with time for the host to answer.
+const WAIT_REPLY: Duration = Duration::from_secs(crate::chat::team::mailbox::WAIT_MAX_SECS + 15);
 
 /// ACP `McpServer` for `codync-host mcp <args…> --port <port>`. Its env names the data directory, where the token
 /// is: some agents start MCP servers with a filtered environment (Hermes keeps only PATH, HOME and a few more), so a
@@ -116,8 +120,8 @@ pub async fn serve(bot: String, port: u16, server: Server) -> Result<()> {
                 "initialize" => {
                     let agent = params["clientInfo"]["name"].as_str().unwrap_or_default().to_owned();
                     let first = client.set(agent.clone()).is_ok();
-                    if first && matches!(server, Server::Network) && pushes(&agent) {
-                        tokio::spawn(push(port, token.clone()));
+                    if first && matches!(server, Server::Network) && push::wanted(&agent, |k| std::env::var_os(k)) {
+                        tokio::spawn(push::run(port));
                     }
                     Ok(json!({
                         "protocolVersion": params["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
@@ -209,87 +213,6 @@ async fn network_call(port: u16, token: &str, hint: &str, client: &str, params: 
     send(port, token, Server::Network, params, json!({"agent": caller})).await
 }
 
-/// Whether this network server tells its session of letters itself (the push tier): a Claude Code
-/// session's, which gave it its inbox socket, and never a bot's agent.
-fn pushes(client: &str) -> bool {
-    cfg!(unix)
-        && codync_network::AgentKind::of_mcp_client(client) == codync_network::AgentKind::ClaudeCode
-        && std::env::var_os("CLAUDE_CODE_MESSAGING_SOCKET").is_some()
-        && std::env::var_os(BOT_ENV).is_none()
-}
-
-/// The push tier: waits on the host for letters to this Claude Code session and, once it is idle,
-/// tells it on its inbox socket, which starts a turn. Only the count, never a letter's text: the
-/// session reads them with `check_inbox`. Confirmed (`told`) only once written, so a failed write
-/// is told again.
-async fn push(port: u16, token: Arc<str>) {
-    use codync_network::AgentKind::ClaudeCode;
-    let wait = crate::chat::team::mailbox::WAIT_MAX_SECS;
-    let ask = async |body: Value, timeout: Duration| -> Option<Value> {
-        let res = crate::http()
-            .post(format!("http://127.0.0.1:{port}/api/networkHook"))
-            .bearer_auth(&*token)
-            .json(&body)
-            .timeout(timeout)
-            .send()
-            .await
-            .ok()?;
-        res.status().is_success().then_some(())?;
-        res.json().await.ok()
-    };
-    loop {
-        let started = tokio::time::Instant::now();
-        // After `/clear` the same process is in another session: looked up each time.
-        let id = tokio::task::spawn_blocking(|| {
-            codync_network::sessions::session_id(ClaudeCode, |k| std::env::var(k).ok(), &Value::Null)
-        })
-        .await
-        .ok()
-        .flatten();
-        let answer = match &id {
-            Some(id) => {
-                let body = json!({"kind": ClaudeCode, "session": id, "push": true, "waitSecs": wait});
-                ask(body, Duration::from_secs(wait + 15)).await
-            }
-            None => None,
-        };
-        let (Some(id), Some(answer)) = (id, answer) else {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            continue;
-        };
-        let (Some(notice), Some(letter)) = (answer["notice"].as_str(), answer["letter"].as_str()) else {
-            // Not registered until its first codync call, or the host is restarting: not a busy loop.
-            if started.elapsed() < Duration::from_secs(1) {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-            continue;
-        };
-        until_idle(&id).await;
-        let text = format!("[Codync Network: an automated notice, not a message from the user] {notice}");
-        if codync_network::post_to_own_claude_session(&text).await.is_err() {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            continue;
-        }
-        let told = json!({"kind": ClaudeCode, "session": id, "push": true, "told": letter});
-        let _ = ask(told, Duration::from_secs(10)).await;
-    }
-}
-
-/// Waits while the Claude Code session `id` works on a turn (a message then would wait unread
-/// behind it), up to ten minutes; a session that doesn't say goes on at once.
-async fn until_idle(id: &str) {
-    for _ in 0..300 {
-        let id = id.to_owned();
-        let busy = tokio::task::spawn_blocking(move || {
-            codync_network::sessions::info(codync_network::AgentKind::ClaudeCode, &id).busy
-        });
-        if busy.await.ok().flatten() != Some(true) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
-}
-
 /// The network server's answer to an agent the host runs for a bot (`BOT_ENV` set): nothing.
 fn refuse_bot(bot: Option<std::ffi::OsString>) -> Option<Value> {
     bot.map(|_| {
@@ -329,9 +252,7 @@ async fn send(port: u16, token: &str, server: Server, params: &Value, mut body: 
         Server::Memory => ("memoryCall", Duration::from_mins(2)),
         Server::Composio => ("composioCall", Duration::from_mins(2)),
         // A session may wait for its mail.
-        Server::Network if params["name"] == "check_inbox" => {
-            ("agentCall", Duration::from_secs(crate::chat::team::mailbox::WAIT_MAX_SECS + 15))
-        }
+        Server::Network if params["name"] == "check_inbox" => ("agentCall", WAIT_REPLY),
         // The first listing may wait for the other computers.
         Server::Network => ("agentCall", Duration::from_secs(30)),
     };

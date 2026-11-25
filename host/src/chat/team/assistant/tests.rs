@@ -414,14 +414,14 @@ async fn a_hook_tells_its_session_of_new_mail_once() {
 #[tokio::test]
 async fn a_push_waits_for_a_letter_and_wakes_a_session_only_so_often() {
     use crate::chat::team::mailbox::{HookAsk, hook};
-    use crate::network::sessions::WAKES_PER_HOUR;
+    use crate::network::sessions::{Tier, WAKES_PER_HOUR};
     use codync_network::AgentKind::{ClaudeCode, Codex};
     let f = Fixture::new();
     let hub = &f.hub;
     let (claude, codex) = (session(ClaudeCode, "s1"), session(Codex, "t1"));
     local_call(hub, &claude, "whoami", &json!({})).await.unwrap();
     let push = |told: Option<String>, secs: u64| async move {
-        let ask = HookAsk { told: told.as_deref(), push: true, wait: std::time::Duration::from_secs(secs) };
+        let ask = HookAsk { told: told.as_deref(), tier: Tier::Push, wait: std::time::Duration::from_secs(secs) };
         hook(hub, ClaudeCode, "s1", ask).await.unwrap()
     };
     let send = || async {

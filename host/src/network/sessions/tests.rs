@@ -112,7 +112,7 @@ fn a_hook_tells_of_new_mail_once_and_never_registers() {
         .register(&store, &caller(AgentKind::Codex, Some("t1"), "/tmp"), None, || Ok("api-codex".into()))
         .unwrap();
     assert_eq!(s.key, session_key(AgentKind::Codex, "t1"));
-    assert_eq!(s.tier(), Tier::Pull);
+    assert_eq!(s.tier, Tier::Pull);
     let letter = |id: &str| Mail { id: id.into(), from: "x".into(), body: "hi".into(), reply_to: None, at: 0 };
     assert_eq!(
         sessions.hook(&store, &s.key, Tier::Turn).unwrap(),
@@ -142,7 +142,7 @@ fn a_hook_tells_of_new_mail_once_and_never_registers() {
         Some(0),
         "a late older confirmation undoes nothing"
     );
-    assert_eq!(sessions.by_key(&store, &s.key).unwrap().tier(), Tier::Turn);
+    assert_eq!(sessions.by_key(&store, &s.key).unwrap().tier, Tier::Turn);
 }
 
 #[test]
@@ -154,8 +154,11 @@ fn a_tier_only_rises_and_wakes_are_capped() {
         .unwrap();
     assert!(sessions.hook(&store, &s.key, Tier::Push).unwrap().unwrap().raised);
     assert!(!sessions.hook(&store, &s.key, Tier::Turn).unwrap().unwrap().raised);
-    assert_eq!(sessions.by_key(&store, &s.key).unwrap().tier(), Tier::Push, "never lowered");
-    assert!((0..WAKES_PER_HOUR).all(|_| sessions.wake(&s.key)));
-    assert!(!sessions.wake(&s.key), "an hour's wakes are used up");
-    assert!(sessions.wake("claude-code:other"), "per session");
+    assert_eq!(sessions.by_key(&store, &s.key).unwrap().tier, Tier::Push, "never lowered");
+    assert!((0..WAKES_PER_HOUR).all(|_| sessions.may_wake(&s.key, "1") == Wake::Allowed), "asking spends nothing");
+    (0..WAKES_PER_HOUR).for_each(|_| sessions.woke(&s.key));
+    assert_eq!(sessions.may_wake(&s.key, "1"), Wake::Limited, "an hour's wakes are used up");
+    assert_eq!(sessions.may_wake(&s.key, "1"), Wake::StillLimited, "said once per letter");
+    assert_eq!(sessions.may_wake(&s.key, "2"), Wake::Limited);
+    assert_eq!(sessions.may_wake("claude-code:other", "1"), Wake::Allowed, "per session");
 }

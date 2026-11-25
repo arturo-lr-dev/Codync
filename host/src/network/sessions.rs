@@ -122,10 +122,6 @@ pub struct Hooked {
 }
 
 impl Session {
-    pub fn tier(&self) -> Tier {
-        self.tier
-    }
-
     /// The agent's own id for it; `None` for a temporary one.
     pub fn id(&self) -> Option<&str> {
         if self.temporary { None } else { self.key.split_once(':').map(|(_, id)| id) }
@@ -160,8 +156,25 @@ pub struct Sessions {
     lock: Mutex<()>,
     /// Woken when mail arrives, for `check_inbox` waits.
     pub arrived: tokio::sync::Notify,
-    /// When each session was last woken by a push, within the hour.
-    wakes: Mutex<std::collections::HashMap<String, Vec<i64>>>,
+    /// Each session's wakes by a push.
+    wakes: Mutex<std::collections::HashMap<String, Wakes>>,
+}
+
+/// When a session was woken by a push within the hour, and the letter a push last couldn't wake it for.
+#[derive(Default)]
+struct Wakes {
+    at: Vec<i64>,
+    limited: Option<String>,
+}
+
+/// Whether a push may wake a session for a letter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+    Allowed,
+    /// Woken `WAKES_PER_HOUR` times this hour: the first refusal for this letter.
+    Limited,
+    /// Refused for this letter already.
+    StillLimited,
 }
 
 impl Sessions {
@@ -291,18 +304,27 @@ impl Sessions {
         Ok(Some(Hooked { unread: if newest.is_some() { waiting.len() } else { 0 }, newest, raised }))
     }
 
-    /// Whether the session at `key` may be woken now: at most `WAKES_PER_HOUR` pushes an hour, so
-    /// two sessions that answer each other's letters can't keep each other working unattended.
-    pub fn wake(&self, key: &str) -> bool {
+    /// Whether a push may wake the session at `key` now for `letter`: at most `WAKES_PER_HOUR` times
+    /// an hour, so two sessions that answer each other's letters can't keep each other working
+    /// unattended. Asking spends nothing: a wake counts once it was told (`woke`).
+    pub fn may_wake(&self, key: &str, letter: &str) -> Wake {
         let now = now_ms();
         let mut wakes = self.wakes.locked();
-        let recent = wakes.entry(key.to_owned()).or_default();
-        recent.retain(|at| now - at < HOUR_MS);
-        if recent.len() >= WAKES_PER_HOUR {
-            return false;
+        let w = wakes.entry(key.to_owned()).or_default();
+        w.at.retain(|at| now - at < HOUR_MS);
+        if w.at.len() < WAKES_PER_HOUR {
+            return Wake::Allowed;
         }
-        recent.push(now);
-        true
+        if w.limited.as_deref() == Some(letter) {
+            return Wake::StillLimited;
+        }
+        w.limited = Some(letter.to_owned());
+        Wake::Limited
+    }
+
+    /// A push woke the session at `key`.
+    pub fn woke(&self, key: &str) {
+        self.wakes.locked().entry(key.to_owned()).or_default().at.push(now_ms());
     }
 
     /// The session's hook printed the notice of the letters up to `letter`: later hooks keep quiet

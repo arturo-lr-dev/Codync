@@ -182,7 +182,7 @@ that was off learns of a removal.
 - **Mailbox** (kv `network_mail`, by session key, 100 letters per session): `message_bot` to a session's address leaves a letter;
   `check_inbox` (`waitSecs` up to 50) returns them, each inside a random boundary with a note that they aren't the
   user's words, and counts them read. Every tool result carries `you` (the address) and, with mail waiting,
-  `unread` (a count, never text). The tier is `pull`, or `turn` once its agent runs our hook (below).
+  `unread` (a count, never text). The tier is `pull`, `turn` once its agent runs our hook, or `push` once its MCP server waits (below); it only rises.
 - **Turn tier** (`codync-host network hook <codex|copilot|grok>`, local API `networkHook`, loopback only): the
   agent's `PostToolUse` and `Stop` hooks run it with the hook's JSON on stdin (`hook_event_name`, `session_id`,
   the same id its MCP server gives). It tells the session how many letters wait (a count, never their text) and, once it printed that,
@@ -191,8 +191,8 @@ that was off learns of a removal.
   step doesn't repeat it and a `Stop` that keeps the turn going (`decision: block`) can't loop, while a notice the
   hook never got (a timeout) is told again; a hook also counts as the session being seen (saved once a day); the agent reads them with
   `check_inbox` as before. It never registers a session (only its MCP server does) and prints nothing when the host
-  is down, the event isn't one of those two, or `CODYNC_BOT` is set; it waits at most 2 s for its stdin and the answer, and 2 s for the confirmation. The first hook marks the
-  session `hooked` (tier `turn`). What each agent reads back is `codync_network::hooks` (Codex and Grok:
+  is down, the event isn't one of those two, or `CODYNC_BOT` is set; it waits at most 2 s for its stdin and the answer, and 2 s for the confirmation. The first hook raises the
+  session's tier to `turn`. What each agent reads back is `codync_network::hooks` (Codex and Grok:
   `hookSpecificOutput.additionalContext`, Codex refusing any other field; Copilot CLI: top-level
   `additionalContext`). Checked end to end with each agent's CLI on aimock. Adding the hooks (the setup command) is
   phase 5; until then, by hand:
@@ -223,13 +223,13 @@ that was off learns of a removal.
   hadn't taken yet (it was busy) is lost, its notice already completed.
 - **Push tier** (Claude Code on macOS and Linux): the session's own `codync-host mcp network` (`mcp::push`) waits on
   `networkHook` (`push`, `waitSecs` up to 50, woken by `arrived`) and, once the session is idle (its registry's
-  `status`), writes the same count-only notice, marked as an automated notice and not the user's words, to the
+  `status`), asks again (the session may have read its mail meanwhile) and writes the same count-only notice, marked as an automated notice and not the user's words, to the
   inbox socket and token Claude Code gives its own children (`codync_network::post_to_own_claude_session`): an idle
   session starts a turn on it. A message written mid-turn didn't reach the turn in testing, so it waits for idle.
   Claude Code itself frames it as from "another Claude session" with its own rules against escalation. Confirmed
   (`told`, `push`) only once written. A session is woken at most `WAKES_PER_HOUR` (12) times an hour, so two
-  sessions answering each other can't keep each other working unattended; past that its letters wait for
-  `check_inbox`. Never for a bot's agent (`CODYNC_BOT`). Its tier is `push` from its first wait; a tier only rises.
+  sessions answering each other can't keep each other working unattended; a wake counts once confirmed, and past that the session isn't woken
+  again until the hour's count frees up, or it reads them with `check_inbox` itself (`wake_limited` once per held letter). Never for a bot's agent (`CODYNC_BOT`). Its tier is `push` from its first wait; a tier only rises.
 - A Codync bot's agent runs with `CODYNC_BOT` set, so a user-scope `codync` server it loads refuses its calls
   (the bot has its team tools).
 - PostHog: `network_session` with `action` (`registered`, `renamed`, `posted`, `read`, `answered`, `asked`, `ask_failed`, `expired`, `dropped`, `hooked`, `told`, `pushes`, `pushed`, `wake_limited`) and `kind` ([catalog](../reference/analytics-events.md)).

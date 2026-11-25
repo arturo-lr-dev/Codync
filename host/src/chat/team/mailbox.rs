@@ -1,11 +1,12 @@
 //! The pull tier: a coding agent's session on this computer (`codync-host mcp network`) reads its
 //! mail itself. `whoami` and `set_name` are its address, `check_inbox` its letters, and every
-//! tool result says its address and how many letters wait (a count, never their text). The turn
-//! tier (`hook`) tells it the same count at its next step, from its agent's hook.
+//! tool result says its address and how many letters wait (a count, never their text). `hook`
+//! tells it the same count sooner: at its next step from its agent's hook (the turn tier), or as
+//! soon as a letter comes from its own MCP server (the push tier, `mcp::push`).
 
 use crate::analytics::SessionAction;
 use crate::hub::Hub;
-use crate::network::sessions::{Mail, Session, Tier};
+use crate::network::sessions::{Mail, Session, Tier, Wake};
 use crate::store::now_ms;
 use anyhow::{Result, anyhow, bail};
 use codync_network::AgentKind;
@@ -56,7 +57,7 @@ pub(super) async fn call(hub: &Hub, session: &Session, tool: &str, args: &Value)
 
 fn whoami(hub: &Hub, s: &Session) -> Value {
     let computer = hub.network.my_name().unwrap_or_else(|| "this computer".into());
-    let mut v = json!({"address": s.address, "kind": s.kind, "computer": computer, "tier": s.tier()});
+    let mut v = json!({"address": s.address, "kind": s.kind, "computer": computer, "tier": s.tier});
     if let Some(title) = &s.title {
         v["title"] = title.clone().into();
     }
@@ -152,15 +153,20 @@ pub(crate) fn post(
 }
 
 /// What a `networkHook` call asks.
-#[derive(Default)]
 pub(crate) struct HookAsk<'a> {
     /// Confirms the notice of the letters up to this one was told (the newest letter's id).
     pub told: Option<&'a str>,
-    /// From the session's own MCP server, which tells it as letters come (the push tier); else
-    /// its agent's hook (the turn tier).
-    pub push: bool,
+    /// Who asks: its agent's hook (`Turn`) or the session's own MCP server, which tells it as
+    /// letters come (`Push`).
+    pub tier: Tier,
     /// Waits up to this long for a letter when none is new.
     pub wait: Duration,
+}
+
+impl Default for HookAsk<'_> {
+    fn default() -> Self {
+        Self { told: None, tier: Tier::Turn, wait: Duration::ZERO }
+    }
 }
 
 /// `networkHook`: what `kind`'s session `id` is told — that letters wait, until it confirms it told
@@ -173,31 +179,39 @@ pub(crate) async fn hook(hub: &Hub, kind: AgentKind, id: &str, ask: HookAsk<'_>)
     if let Some(letter) = ask.told {
         let saved = sessions.told(&hub.store, &key, letter)?;
         if saved {
-            let action = if ask.push { SessionAction::Pushed } else { SessionAction::Told };
+            let action = if ask.tier == Tier::Push {
+                sessions.woke(&key);
+                SessionAction::Pushed
+            } else {
+                SessionAction::Told
+            };
             crate::analytics::network_session(hub, action, kind);
         }
         return Ok(json!({"saved": saved}));
     }
-    let tier = if ask.push { Tier::Push } else { Tier::Turn };
     let until = tokio::time::Instant::now() + ask.wait.min(Duration::from_secs(WAIT_MAX_SECS));
     loop {
         // Registered before looking, so a letter that comes between the two still wakes it.
         let arrived = sessions.arrived.notified();
-        let Some(hooked) = sessions.hook(&hub.store, &key, tier)? else { return Ok(json!({})) };
+        let Some(hooked) = sessions.hook(&hub.store, &key, ask.tier)? else { return Ok(json!({})) };
         if hooked.raised {
-            tracing::info!(kind = kind.as_str(), tier = ?tier, "a session hears of its mail sooner");
-            let action = if ask.push { SessionAction::Pushes } else { SessionAction::Hooked };
+            tracing::info!(kind = kind.as_str(), tier = ?ask.tier, "a session hears of its mail sooner");
+            let action = if ask.tier == Tier::Push { SessionAction::Pushes } else { SessionAction::Hooked };
             crate::analytics::network_session(hub, action, kind);
             crate::network::emit(hub);
         }
         if let Some(letter) = hooked.newest {
-            if !ask.push || sessions.wake(&key) {
-                let n = hooked.unread;
-                return Ok(json!({"letter": letter, "notice": format!(
-                    "Codync Network: {n} letter(s) from other agents wait for you. Read them with the check_inbox tool (codync MCP server) when you can."
-                )}));
+            let wake = if ask.tier == Tier::Push { sessions.may_wake(&key, &letter) } else { Wake::Allowed };
+            match wake {
+                Wake::Allowed => {
+                    let n = hooked.unread;
+                    return Ok(json!({"letter": letter, "notice": format!(
+                        "Codync Network: {n} letter(s) from other agents wait for you. Read them with the check_inbox tool (codync MCP server) when you can."
+                    )}));
+                }
+                Wake::Limited => crate::analytics::network_session(hub, SessionAction::WakeLimited, kind),
+                Wake::StillLimited => {}
             }
-            crate::analytics::network_session(hub, SessionAction::WakeLimited, kind);
         }
         if tokio::time::timeout_at(until, arrived).await.is_err() {
             return Ok(json!({}));

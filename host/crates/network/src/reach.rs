@@ -297,4 +297,32 @@ mod tests {
         assert!(post_to_claude(&dir, "gone", "hi").await.unwrap_err().to_string().contains("isn't running"));
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_token_goes_before_the_user_frame() {
+        use tokio::io::AsyncReadExt;
+        let dir = std::env::temp_dir().join(format!("codync-network-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("inbox.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let read = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut got = String::new();
+            conn.read_to_string(&mut got).await.unwrap();
+            got
+        });
+        write_frame(&socket, Some("t0k"), "hello").await.unwrap();
+        let got = read.await.unwrap();
+        let frames: Vec<serde_json::Value> = got.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(
+            frames,
+            [
+                serde_json::json!({"type": "auth", "token": "t0k"}),
+                serde_json::json!({"type": "user", "message": {"role": "user", "content": "hello"}}),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
