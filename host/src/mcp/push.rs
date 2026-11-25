@@ -46,7 +46,14 @@ pub(super) async fn run(port: u16) {
             }
             continue;
         }
-        until_idle(&id).await;
+        // Still busy after ten minutes: a message now wouldn't reach it, so it's asked again later.
+        if !until_idle(&id).await {
+            continue;
+        }
+        // A `/clear` meanwhile put this process in another session, whose inbox this isn't.
+        if session_id().await.as_deref() != Some(id.as_str()) {
+            continue;
+        }
         // Asked again: the session may have read its mail during the turn it was busy with.
         let Some(answer) = ask(port, json!({"kind": ClaudeCode, "session": id, "push": true})).await else { continue };
         let (Some(notice), Some(letter)) = (answer["notice"].as_str(), answer["letter"].as_str()) else { continue };
@@ -75,16 +82,18 @@ async fn session_id() -> Option<String> {
 }
 
 /// Waits while the Claude Code session `id` works on a turn (a message then would wait unread
-/// behind it), up to ten minutes; a session that doesn't say goes on at once.
-async fn until_idle(id: &str) {
+/// behind it), up to ten minutes; a session that doesn't say goes on at once. False when it is
+/// still busy then.
+async fn until_idle(id: &str) -> bool {
     for _ in 0..IDLE_POLLS {
         let id = id.to_owned();
         let busy = tokio::task::spawn_blocking(move || codync_network::sessions::info(ClaudeCode, &id).busy);
         if busy.await.ok().flatten() != Some(true) {
-            return;
+            return true;
         }
         sleep(IDLE_POLL).await;
     }
+    false
 }
 
 #[cfg(test)]

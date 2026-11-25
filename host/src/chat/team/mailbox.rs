@@ -178,14 +178,13 @@ pub(crate) async fn hook(hub: &Hub, kind: AgentKind, id: &str, ask: HookAsk<'_>)
     let sessions = &hub.network.sessions;
     if let Some(letter) = ask.told {
         let saved = sessions.told(&hub.store, &key, letter)?;
-        if saved {
-            let action = if ask.tier == Tier::Push {
-                sessions.woke(&key);
-                SessionAction::Pushed
-            } else {
-                SessionAction::Told
-            };
-            crate::analytics::network_session(hub, action, kind);
+        // A push confirms once per notice it wrote: that wake counts even when a newer letter or a
+        // read moved the inbox on meanwhile.
+        if ask.tier == Tier::Push {
+            sessions.woke(&key);
+            crate::analytics::network_session(hub, SessionAction::Pushed, kind);
+        } else if saved {
+            crate::analytics::network_session(hub, SessionAction::Told, kind);
         }
         return Ok(json!({"saved": saved}));
     }
