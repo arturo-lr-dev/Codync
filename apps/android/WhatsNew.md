@@ -20,7 +20,6 @@ else a generic "Bug fixes and improvements" line. Delete old sections.
 - 在 Bot 列表長按刪除 Bot 或群組聊天，確認後會真的刪掉。
 - 選 agent 時一起選登入設定檔：Bot 設定和 fallback 的 agent 清單裡，每個 agent 依登入設定檔各列一次，清單最後可以新增登入設定檔；原本獨立的「登入設定檔」列已移除。
 - 聊天的輸入框改成上下兩層：上面打字，下面一排是加檔案的 +、Bot 目前的 agent 和模型、麥克風和送出鍵。點模型就能直接換 agent、登入設定檔、模型和推理強度，不必進 Bot 設定。
-- 電腦的 Network 頁面會列出這台電腦的 coding agent session（Claude Code、Codex…）以及是否在執行。
 - 在中國大陸也能收到推播通知了。
 - 電腦的「網路」頁會列出這台電腦上的程式開發代理會話（Claude Code、Codex 等）：標題、位址和是否正在執行。
 
