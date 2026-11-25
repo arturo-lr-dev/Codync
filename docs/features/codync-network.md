@@ -196,16 +196,20 @@ that was off learns of a removal.
   `additionalContext`). Checked end to end with each agent's CLI on aimock. 
 - **Setup** (`codync-host network setup [agent…] [--remove]`, `network_cli/setup.rs`): with no agent named, every
   one installed here (Claude Code, Codex, Copilot CLI, Grok, pi, Antigravity, Cursor, opencode). The MCP server goes in
-  as `codync` = this binary's own path + `mcp network` (`--port` when not the default), through the agent's own
+  as `codync` = this binary's own path (Homebrew's `bin` link rather than its versioned keg) + `mcp network` (`--port` when not the default), through the agent's own
   `mcp add` (user scope), or into its file where it has none (Cursor `~/.cursor/mcp.json`, opencode
   `opencode.jsonc` or `opencode.json` in its config folder, edited only while it parses as plain JSON). Hooks (macOS and Linux): Copilot CLI and Grok get a
   file of our own (`~/.copilot/hooks/codync.json`, `~/.grok/hooks/codync.json`); Codex's shared `hooks.json` gets
   one group per event appended last, an older one of ours replaced in place, since Codex trusts each hook by its
   place (approve them once in `/hooks`). The agent's config is read first: a `codync` entry that isn't a
   `codync-host … mcp network` server is left alone and reported, one of ours at another path or with other
-  arguments is replaced, a file that doesn't parse is never written. Running it again changes nothing; `--remove`
+  arguments is replaced (also a Claude Code project's own, local-scope one, which wins over the user's: removed with
+  `claude mcp remove -s local` in that folder), a file that doesn't parse is never written. Each agent's config folder
+  follows its variable (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `GROK_HOME`, `PI_CODING_AGENT_DIR`,
+  `XDG_CONFIG_HOME`); a file reached through a link is written at its target with its mode kept. A host on another data folder (`CODYNC_HOME`, a sandbox) isn't reached: the agents start the server without that variable, and setup says so. Running it again changes nothing; `--remove`
   takes out only ours. Works without the host; each agent's outcome is counted through `track` when it runs
-  (`network_setup`).
+  (`network_setup`, with the failure's category). A server added by hand with the old `--name` flag no longer starts;
+  running setup replaces it.
 - **Other computers**: a session is offered to a network only when one of its rules is an `allow` naming the
   session's address (`rules::opens`; `*` doesn't count), as `Reach::Mailbox`. Its letters, too, pass only a rule
   that names it (`rules::mailbox_access`: a `*` allow doesn't open it, while a `*` deny or ceiling still applies;
