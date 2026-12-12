@@ -34,6 +34,7 @@ qwen-code 0.26.5.
 | Doubao | [doubao.md](doubao.md) |
 | Grok Build | [grok-build.md](grok-build.md) |
 | Hermes | [hermes.md](hermes.md) |
+| Kimi Code | [kimi.md](kimi.md) |
 | Kilo | [kilo.md](kilo.md) |
 | Mistral Vibe | [mistral-vibe.md](mistral-vibe.md) |
 | oh-my-pi | [oh-my-pi.md](oh-my-pi.md) |

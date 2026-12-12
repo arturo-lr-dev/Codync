@@ -5,7 +5,7 @@ use super::launch::{
     Background, claude_meta, codex_config, launch_commands, resolve_candidate, select_model, start_agent, start_first,
     system_prompt,
 };
-use super::{Actor, Adapter, Conn, Instructions, ServerWatch, background_work};
+use super::{Actor, Adapter, Conn, Instructions, ServerWatch, background_work, kimi_env};
 use crate::agent::own_memory;
 use crate::analytics::{self, Retired};
 use crate::chat::work::SetupTimedOut;
@@ -207,6 +207,7 @@ impl Actor {
         env.push((crate::mcp::BOT_ENV.into(), self.cfg.id.clone()));
         self.hub.set_runtime(&self.id(), |r| r.activity = "Starting agent…".into());
         own_memory::apply(&self.cfg, &mut env, &mut command).await;
+        kimi_env::apply(&self.cfg.backend, &mut env);
         let background = if self.cfg.is_thread() { Background::Reported } else { Background::Unreported };
         let conn = start_agent(&self.cfg.backend, server, &command[0], &self.cfg.cwd, &env, budget, background)
             .await
