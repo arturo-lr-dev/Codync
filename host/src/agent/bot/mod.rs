@@ -27,6 +27,7 @@ mod fallback;
 mod fast_mode;
 mod files;
 mod inflight;
+mod kimi_env;
 mod launch;
 mod lifecycle;
 mod modes;
