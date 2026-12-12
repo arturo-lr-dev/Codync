@@ -222,7 +222,17 @@ pub(super) fn begin(hub: &Hub, bot: &str, task: &mut Task) -> Result<Begin> {
             if let Some(folder) = prepared.folder.as_deref().filter(|f| !std::path::Path::new(f).is_dir()) {
                 let detail = routines::could_not_start(format!("its folder {folder} is gone"));
                 let ran = routines::Ran { timed_out: false, thread: None };
-                hub.routines.complete(hub, run, routines::Status::Failed, Some(detail), None, &ran)?;
+                hub.routines.complete(
+                    hub,
+                    run,
+                    &routines::Completion {
+                        status: routines::Status::Failed,
+                        detail: Some(detail),
+                        text: None,
+                        streamed: None,
+                    },
+                    &ran,
+                )?;
                 return Ok(Begin::Gone);
             }
             if let Err(error) = hub.routines.mark_started(&hub.store, run) {
@@ -321,7 +331,7 @@ fn routine_result(hub: &Hub, bot: &str, task: &Task, run: &str) -> Result<()> {
         hub.add_entry_once(&routines::reply_id(run), &Lane::main(bot), EntryKind::Agent, turn, &data)?;
     }
     let ran = routines::Ran { timed_out: task.failure == Some(Failure::TimedOut), thread: task.thread.as_deref() };
-    hub.routines.complete(hub, run, status, detail, text, &ran)
+    hub.routines.complete(hub, run, &routines::Completion { status, detail, text, streamed: None }, &ran)
 }
 
 /// Gives the asking bot its reply: the task's last message, or why there is none.
@@ -385,7 +395,17 @@ pub(super) fn settle_runs(hub: &Arc<Hub>) {
             hub.routines.unbox(&hub.store, &run)
         } else {
             let ran = routines::Ran { timed_out: false, thread: None };
-            hub.routines.complete(hub, &run, routines::Status::Interrupted, Some(super::CUT_OFF.into()), None, &ran)
+            hub.routines.complete(
+                hub,
+                &run,
+                &routines::Completion {
+                    status: routines::Status::Interrupted,
+                    detail: Some(super::CUT_OFF.into()),
+                    text: None,
+                    streamed: None,
+                },
+                &ran,
+            )
         };
         if let Err(error) = settled {
             host_error!(hub, "couldn't settle a routine run the box lost", run, error = format!("{error:#}"));

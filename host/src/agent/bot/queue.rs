@@ -317,7 +317,7 @@ impl Actor {
                         }
                         Err(error) => {
                             let why = crate::routines::could_not_start(format_args!("{error:#}"));
-                            self.finish_routine(crate::routines::Status::Failed, Some(why), None);
+                            self.finish_routine(crate::routines::Status::Failed, Some(why), None, None);
                         }
                     }
                     continue;
@@ -500,7 +500,7 @@ impl Actor {
             self.report_turn(false, Some(e), "start_failed");
         }
         let why = crate::routines::could_not_start(format_args!("{e:#}"));
-        self.finish_routine(crate::routines::Status::Failed, Some(why), None);
+        self.finish_routine(crate::routines::Status::Failed, Some(why), None, None);
         self.complete_request(Err(crate::chat::team::no_reply::not_started(format_args!("{e:#}"))), false);
         self.complete_group(Err(anyhow!("couldn't start: {e:#}")));
         if !self.invite_sign_in(e) {
@@ -582,11 +582,12 @@ impl Actor {
         status: crate::routines::Status,
         detail: Option<String>,
         text: Option<String>,
+        streamed: Option<crate::routines::Streamed>,
     ) {
         if let Some(id) = self.active_routine.take() {
             // The deadline also covers a session setup that ran out the clock before any turn began.
             let timed_out = self.routine_timed_out || self.routine_deadline.is_some_and(|d| Instant::now() >= d);
-            self.routine_completion = Some(RoutineCompletion { id, status, detail, text, timed_out });
+            self.routine_completion = Some(RoutineCompletion { id, status, detail, text, streamed, timed_out });
             self.routine_deadline = None;
             self.retry_routine_completion();
         }
@@ -602,9 +603,12 @@ impl Actor {
         match self.hub.routines.complete(
             &self.hub,
             &completion.id,
-            completion.status,
-            completion.detail.clone(),
-            completion.text.clone(),
+            &crate::routines::Completion {
+                status: completion.status,
+                detail: completion.detail.clone(),
+                text: completion.text.clone(),
+                streamed: completion.streamed.clone(),
+            },
             &ran,
         ) {
             Ok(()) => {
@@ -637,6 +641,7 @@ impl Actor {
             self.finish_routine(
                 crate::routines::Status::Interrupted,
                 Some("No saved agent session is available".into()),
+                None,
                 None,
             );
             self.turn_over(Outcome::Failed(Failure::Restart, work::CUT_OFF.into()));

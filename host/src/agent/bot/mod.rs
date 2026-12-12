@@ -134,6 +134,7 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         reports: Vec::new(),
         prompt_call: None,
         seg: Seg::None,
+        streamed: crate::routines::Streamed::default(),
         tools: HashMap::new(),
         plan_entry: None,
         last_text: None,
@@ -347,6 +348,8 @@ struct Actor {
     plan_entry: Option<String>,
     /// What it wrote last this turn, since its last `send_message` or `react`.
     last_text: Option<String>,
+    /// Text segments the turn closed, fingerprinted for the routine run's audit row.
+    streamed: crate::routines::Streamed,
     /// Messages the bot sent the user this turn (`send_message`); none: its last text is the reply.
     sent: Vec<String>,
     /// The bot's `react` this turn; with no message sent, it is the reply.
@@ -395,6 +398,8 @@ struct RoutineCompletion {
     status: crate::routines::Status,
     detail: Option<String>,
     text: Option<String>,
+    /// What the turn streamed, kept with the run row even when the final text is empty.
+    streamed: Option<crate::routines::Streamed>,
     /// It hit its time limit, so it isn't tried again on its own.
     timed_out: bool,
 }

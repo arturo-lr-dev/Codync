@@ -170,6 +170,7 @@ impl Actor {
         self.exit_tail = None;
         self.agent_error = None;
         self.seg = Seg::None;
+        self.streamed = crate::routines::Streamed::default();
         self.tools.clear();
         self.plan_entry = None;
         self.last_text = None;
@@ -227,6 +228,7 @@ impl Actor {
             self.finish_routine(
                 crate::routines::Status::Interrupted,
                 Some("The agent could not reload this run's saved session".into()),
+                None,
                 None,
             );
             self.turn_over(Outcome::Failed(Failure::Restart, work::CUT_OFF.into()));
@@ -488,7 +490,7 @@ impl Actor {
                 (crate::routines::Status::Succeeded, None)
             };
             let text = (status == crate::routines::Status::Succeeded).then(|| final_text.clone()).flatten();
-            self.finish_routine(status, detail, text);
+            self.finish_routine(status, detail, text, Some(self.streamed.clone()));
         }
         self.complete_request(reply, stopped);
         self.complete_group(if stopped || failed || stop_reason != "end_turn" {

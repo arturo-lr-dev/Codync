@@ -442,6 +442,9 @@ impl Actor {
             Seg::Open { kind: SegKind::Text, entry_id, buf, .. } if !buf.trim().is_empty() => Some((entry_id, buf)),
             _ => None,
         };
+        if let Some((_, text)) = &text {
+            self.streamed.account(text);
+        }
         // A thread's message that answers its bot's question (`ask_task`) goes to the bot, not into its report.
         if let Some((entry_id, text)) = text
             && crate::chat::work::ask::answered(&self.hub, &self.cfg, &text)
