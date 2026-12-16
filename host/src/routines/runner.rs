@@ -2,12 +2,17 @@
 //! when it reaches the front; the durable outbox reports its outcome separately, so
 //! restarting never needs to rerun the work merely to tell the user how it went.
 use super::{
-    Arc, Context, EntryKind, Hub, Lane, LockExt, Result, Routine, Routines, Run, Status, Store, Value, cancel_run,
-    default_timeout, json, may_run, new_run, now_ms, retry,
+    Arc, Completion, Context, EntryKind, Hub, Lane, LockExt, Mutex, Result, Routine, Routines, Run, Status, Store,
+    Streamed, Value, cancel_run, default_timeout, json, may_run, new_run, now_ms, retry,
 };
 use crate::prompt::{Element, Tag};
 use crate::remote::push::{AlertKind, AlertSource};
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 pub struct Prepared {
     pub prompt: String,
@@ -176,31 +181,37 @@ impl Routines {
         Ok(Some(prepared))
     }
 
-    pub fn complete(
-        &self,
-        hub: &Hub,
-        id: &str,
-        status: Status,
-        detail: Option<String>,
-        text: Option<String>,
-        ran: &Ran,
-    ) -> Result<()> {
-        let failed = matches!(status, Status::Failed | Status::Interrupted);
+    pub fn complete(&self, hub: &Hub, id: &str, done: &Completion, ran: &Ran) -> Result<()> {
+        let failed = matches!(done.status, Status::Failed | Status::Interrupted);
         // A run that hit its time limit could hold the bot that long again.
         let safe = failed && !ran.timed_out && !retry::acted(hub, id, ran.thread);
+        // A reply that ends in `(pass)` says nothing, even with a line before it (a quiet run that added a
+        // reason first): the text stays in the run's trace.
+        let result = done.text.as_ref().filter(|t| !crate::chat::group::ends_in_pass(t)).cloned();
         let withdrawn = self.change(&hub.store, |s| {
             let i = s.runs.iter().position(|r| r.id == id).context("routine run not found")?;
             let mut withdrawn = Vec::new();
             let r = &mut s.runs[i];
             if r.status.active() {
                 let now = now_ms();
-                r.status = status;
+                r.status = done.status;
                 r.finished_at = Some(now);
-                r.detail = detail;
-                // A reply that ends in `(pass)` says nothing, even with a line before it (a quiet run that added a
-                // reason first): the text stays in the run's trace.
-                r.result = text.filter(|t| !crate::chat::group::ends_in_pass(t));
+                r.detail.clone_from(&done.detail);
+                r.result.clone_from(&result);
                 r.report_pending = r.result.is_some() || failed;
+                r.archive_pending = r.result.is_some();
+                // A turn cut off by `watch` can account its last segments before `complete` saves the
+                // run; those segments aren't in `done.streamed`, so they merge chronologically (earlier
+                // turns first, the late segment last) rather than overwrite the late tail.
+                if let Some(incoming) = &done.streamed {
+                    if let Some(kept) = &mut r.streamed {
+                        let mut merged = incoming.clone();
+                        merged.merge(kept);
+                        *kept = merged;
+                    } else {
+                        r.streamed = Some(incoming.clone());
+                    }
+                }
                 if failed {
                     withdrawn = retry::after_failure(s, i, safe, now);
                 }
@@ -212,6 +223,20 @@ impl Routines {
         })?;
         retry::withdraw(hub, &withdrawn);
         Ok(())
+    }
+
+    /// A run in a thread whose time limit fired while its turn was still open was already completed by
+    /// `chat::work::sources::watch`; the cut-off turn's fingerprint arrives once `finish_turn` closes it.
+    pub(crate) fn account_streamed(&self, store: &Store, id: &str, streamed: &Streamed) -> Result<()> {
+        if streamed.segments == 0 {
+            return Ok(());
+        }
+        self.change(store, |s| {
+            if let Some(run) = s.runs.iter_mut().find(|r| r.id == id) {
+                run.streamed.get_or_insert_with(Streamed::default).merge(streamed);
+            }
+            Ok(())
+        })
     }
 
     pub fn disable_bot(&self, store: &Store, bot: &str) -> Result<()> {
@@ -244,9 +269,10 @@ impl Routines {
         })
     }
 
-    /// Retry reporting independently of the run itself: a successful run's reply is already in the chat and only
-    /// alerts; a failed one leaves a notice, which alerts unless the run is tried again on its own. The entry ID
-    /// deduplicates a crash after SQLite inserted the notice but before this ack.
+    /// Retry reporting independently of the run itself: a successful run's reply should already be in the chat,
+    /// so it only alerts; a failed one leaves a notice, which alerts unless the run is tried again on its own.
+    /// The entry ID deduplicates a crash after SQLite inserted the notice but before this ack. The run row keeps
+    /// its result until retention prunes it, so an output whose streamed copy never landed is still recoverable.
     fn publish(&self, hub: &Hub) -> Result<()> {
         let pending: Vec<_> = self.state.locked().runs.iter().filter(|r| r.report_pending).cloned().collect();
         for run in pending {
@@ -269,8 +295,9 @@ impl Routines {
             };
             self.change(&hub.store, |s| {
                 if let Some(r) = s.runs.iter_mut().find(|r| r.id == run.id) {
+                    // The result stays on the row until retention prunes it: when the streamed
+                    // copy in the chat never materialized, the output is still recoverable.
                     r.report_pending = false;
-                    r.result = None;
                 }
                 Ok(())
             })?;
@@ -291,6 +318,64 @@ impl Routines {
             }
         }
         Ok(())
+    }
+
+    /// Hands pending result archives to one background pass ([`Self::archive_results`]) and returns at once, so a
+    /// slow disk never delays scheduling routines or sending follow-ups. Returns whether a new pass started.
+    pub(crate) fn schedule_archiving(hub: &Arc<Hub>, dir: &Path) -> bool {
+        let Ok(pass) = Arc::clone(&hub.routines.archiving.pass).try_lock_owned() else { return false };
+        let weak = Arc::downgrade(hub);
+        let dir = dir.to_path_buf();
+        tokio::spawn(async move {
+            let _pass = pass;
+            if let Some(hub) = weak.upgrade() {
+                hub.routines.archive_results(&hub.store, &dir).await;
+            }
+        });
+        true
+    }
+
+    /// Writes the results waiting for their durable copy off the async workers (`spawn_blocking`), one pass at a
+    /// time ([`Self::schedule_archiving`]). `archive_pending` clears only once the file is on disk: a full or
+    /// read-only disk backs off and keeps the flag, so later passes (and the next host start) try again without
+    /// rerunning the routine.
+    pub(crate) async fn archive_results(&self, store: &Store, dir: &Path) {
+        let pending: Vec<Run> = {
+            let state = self.state.locked();
+            let now = Instant::now();
+            state
+                .runs
+                .iter()
+                .filter(|r| r.archive_pending && r.result.is_some() && self.archiving.due(&r.id, now))
+                .cloned()
+                .collect()
+        };
+        for run in pending {
+            let Some(text) = run.result.clone() else { continue };
+            let (id, target) = (run.id.clone(), dir.to_path_buf());
+            let written = match tokio::task::spawn_blocking(move || archive_result_to(&target, &id, &text)).await {
+                Ok(written) => written.map_err(anyhow::Error::from),
+                Err(error) => Err(anyhow::Error::from(error)),
+            };
+            match written {
+                Ok(()) => {
+                    self.archiving.done(&run.id);
+                    let cleared = self.change(store, |s| {
+                        if let Some(r) = s.runs.iter_mut().find(|r| r.id == run.id) {
+                            r.archive_pending = false;
+                        }
+                        Ok(())
+                    });
+                    if let Err(error) = cleared {
+                        tracing::warn!(run_id = %run.id, error = format!("{error:#}"), "couldn't mark a routine run's result archived");
+                    }
+                }
+                Err(error) => {
+                    let (attempt, retry_in_secs) = self.archiving.failed(&run.id);
+                    tracing::warn!(error = format!("{error:#}"), run_id = %run.id, attempt, retry_in_secs, "couldn't archive a routine run's result; will retry");
+                }
+            }
+        }
     }
 
     /// The queued runs to start now: all but retries still waiting for their time, and those already in a box.
@@ -364,6 +449,7 @@ pub fn start(hub: &Arc<Hub>) {
             if hub.routines.stopping() {
                 break;
             }
+            hub.update_keep_awake();
             if let Err(error) = tick(&hub) {
                 tracing::error!(error = format!("{error:#}"), "routine scheduler failed");
             }
@@ -373,10 +459,10 @@ pub fn start(hub: &Arc<Hub>) {
 }
 
 fn tick(hub: &Arc<Hub>) -> Result<()> {
-    hub.update_keep_awake();
     if let Err(error) = hub.routines.publish(hub) {
         tracing::error!(error = format!("{error:#}"), "routine result publication will retry");
     }
+    Routines::schedule_archiving(hub, &crate::service::data_dir().join("routine-results"));
     let now = now_ms();
     hub.routines.schedule_due(&hub.store, now)?;
     hub.routines.send_due_follow_ups(hub, now)?;
@@ -409,9 +495,376 @@ fn run_prompt(routine: &Routine, event: &str) -> String {
         .to_string()
 }
 
+/// Waits between archive retries after a failure (a full or read-only disk): quick at first, then once a minute
+/// so a stuck disk isn't hammered on every scheduler tick.
+const ARCHIVE_RETRY_SECS: [u64; 5] = [1, 2, 5, 15, 60];
+
+/// What only the running host knows about archiving results: when each failed run may be tried again. Not
+/// persisted: a restart tries every `archive_pending` run on its first tick.
+#[derive(Default)]
+pub(super) struct Archiving {
+    retries: Mutex<HashMap<String, ArchiveRetry>>,
+    /// Held by the one archive pass in flight (`schedule_archiving`).
+    pass: Arc<tokio::sync::Mutex<()>>,
+}
+
+struct ArchiveRetry {
+    attempt: u32,
+    next_at: Instant,
+}
+
+impl Archiving {
+    fn due(&self, id: &str, now: Instant) -> bool {
+        self.retries.locked().get(id).is_none_or(|r| r.next_at <= now)
+    }
+
+    fn failed(&self, id: &str) -> (u32, u64) {
+        let mut retries = self.retries.locked();
+        let attempt = retries.get(id).map_or(1, |r| r.attempt.saturating_add(1));
+        let index = (attempt as usize).saturating_sub(1).min(ARCHIVE_RETRY_SECS.len() - 1);
+        let delay = ARCHIVE_RETRY_SECS[index];
+        retries.insert(id.to_owned(), ArchiveRetry { attempt, next_at: Instant::now() + Duration::from_secs(delay) });
+        (attempt, delay)
+    }
+
+    fn done(&self, id: &str) {
+        self.retries.locked().remove(id);
+    }
+}
+
+/// The run's output on disk, past the run row's retention: a run whose streamed reply never
+/// reached the chat (a corrupted session, a crash before the entries landed) still has its
+/// result here. Called on a blocking worker (`spawn_blocking`), never on an async one.
+fn archive_result_to(dir: &Path, run_id: &str, text: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(format!("{run_id}.md")), text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_hub(name: &str) -> Arc<Hub> {
+        let dir = std::env::temp_dir().join(format!("codync-runner-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
+        Hub::new(store, "test".into(), identity, "test".into(), 0)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reported_run_keeps_its_result_for_the_audit() {
+        let hub = test_hub("publish");
+        let routine = super::super::tests::routine();
+        hub.routines
+            .change(&hub.store, |s| {
+                let mut run = new_run(&routine, Value::Null, None);
+                run.status = Status::Succeeded;
+                run.finished_at = Some(now_ms());
+                run.result = Some("the verdict".into());
+                run.report_pending = true;
+                s.routines.push(routine);
+                s.runs.push(run);
+                Ok(())
+            })
+            .unwrap();
+        hub.routines.publish(&hub).unwrap();
+        let state = hub.routines.state.locked();
+        let run = &state.runs[0];
+        assert!(!run.report_pending);
+        assert_eq!(run.result.as_deref(), Some("the verdict"), "the row keeps the output past publication");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_finished_run_marks_its_archive_pending_and_the_scheduler_writes_it() {
+        let hub = test_hub("complete");
+        let dir = std::env::temp_dir().join(format!("codync-archive-complete-{}", uuid::Uuid::new_v4()));
+        let routine = super::super::tests::routine();
+        hub.routines
+            .change(&hub.store, |s| {
+                let mut run = new_run(&routine, Value::Null, None);
+                run.status = Status::Running;
+                s.routines.push(routine);
+                s.runs.push(run);
+                Ok(())
+            })
+            .unwrap();
+        let id = hub.routines.state.locked().runs[0].id.clone();
+        let mut streamed = Streamed::default();
+        streamed.account("GO: warmup clean");
+        hub.routines
+            .complete(
+                &hub,
+                &id,
+                &Completion {
+                    status: Status::Succeeded,
+                    detail: None,
+                    text: Some("GO: warmup clean".into()),
+                    streamed: Some(streamed),
+                },
+                &Ran { timed_out: false, thread: None },
+            )
+            .unwrap();
+        let archived = dir.join(format!("{id}.md"));
+        {
+            let state = hub.routines.state.locked();
+            assert_eq!(state.runs[0].result.as_deref(), Some("GO: warmup clean"));
+            assert_eq!(state.runs[0].streamed.as_ref().unwrap().segments, 1);
+            assert!(state.runs[0].archive_pending, "complete only marks the archive pending");
+            assert!(!archived.exists(), "complete never touches the disk on the caller's worker");
+        }
+        assert!(Routines::schedule_archiving(&hub, &dir));
+        wait_archived(&hub, &id).await;
+        assert_eq!(std::fs::read_to_string(&archived).unwrap(), "GO: warmup clean");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn wait_archived(hub: &Hub, id: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hub.routines.run(id).is_some_and(|r| r.archive_pending) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the background pass archives the run");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_one_archive_pass_runs_at_a_time() {
+        let hub = test_hub("single-flight");
+        let dir = std::env::temp_dir().join(format!("codync-archive-single-{}", uuid::Uuid::new_v4()));
+        let in_flight = Arc::clone(&hub.routines.archiving.pass).try_lock_owned().expect("no pass running");
+        assert!(!Routines::schedule_archiving(&hub, &dir), "a pass is already in flight");
+        drop(in_flight);
+        assert!(Routines::schedule_archiving(&hub, &dir), "the next pass starts once the guard is free");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::clone(&hub.routines.archiving.pass).try_lock_owned().is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the pass releases its guard when it finishes");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_archive_never_holds_up_scheduling_or_follow_ups() {
+        let hub = test_hub("tick-archive");
+        let dir = std::env::temp_dir().join(format!("codync-archive-tick-{}", uuid::Uuid::new_v4()));
+        let mut bot = crate::chat::calls::context::tests::bot("bot", "Mika", "/tmp");
+        bot.max_threads = Some(0);
+        hub.store.save_bot(&bot).unwrap();
+        let mut rx = hub.attach_bot_for_test("bot");
+
+        let routine = super::super::tests::routine();
+        let now = now_ms();
+        let follow_up = super::super::FollowUp {
+            id: "fu-due".into(),
+            bot_id: "bot".into(),
+            at: now - 1,
+            note: "Check the deploy".into(),
+            created_at: now - 60_000,
+            chain: 0,
+            group: None,
+        };
+        let mut finished = new_run(&routine, Value::Null, None);
+        finished.status = Status::Succeeded;
+        finished.finished_at = Some(now - 1_000);
+        finished.result = Some("late archive".into());
+        finished.report_pending = true;
+        finished.archive_pending = true;
+        let finished_id = finished.id.clone();
+        hub.routines
+            .change(&hub.store, |s| {
+                let mut due_routine = routine;
+                due_routine.next_runs = vec![Some(now - 1)];
+                s.routines.push(due_routine);
+                s.runs.push(finished);
+                s.follow_ups.push(follow_up);
+                Ok(())
+            })
+            .unwrap();
+
+        // A stuck disk holds the single-flight guard for the whole tick.
+        let stuck = Arc::clone(&hub.routines.archiving.pass).try_lock_owned().expect("no pass running");
+        tick(&hub).unwrap();
+
+        {
+            let state = hub.routines.state.locked();
+            assert_eq!(state.routines[0].next_runs[0], Some(now + 59_999), "the due schedule fired");
+            let run = state.runs.iter().find(|r| r.id == finished_id).expect("run kept");
+            assert!(!run.report_pending, "chat publication didn't wait for the archive");
+            assert!(run.archive_pending, "the stuck pass hasn't archived it yet");
+            assert!(
+                state.runs.iter().any(|r| r.boxed && r.status == Status::Pending),
+                "the due run is in the bot's box"
+            );
+        }
+        assert!(matches!(rx.try_recv(), Ok(crate::agent::bot::Cmd::FollowUp(id)) if id == "fu-due"));
+
+        drop(stuck);
+        assert!(Routines::schedule_archiving(&hub, &dir));
+        wait_archived(&hub, &finished_id).await;
+        assert_eq!(std::fs::read_to_string(dir.join(format!("{finished_id}.md"))).unwrap(), "late archive");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_archive_backs_off_and_retries_after_a_restart() {
+        // A regular file blocking `routine-results/` (ENOTDIR/EEXIST) fails `create_dir_all` even
+        // as root (unlike `chmod 0o555`, which UID 0 bypasses).
+        let base = std::env::temp_dir().join(format!("codync-archive-enotdir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let blocker = base.join("routine-results");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let dir = base.join("routine-results");
+
+        let hub = test_hub("archive-enotdir");
+        let routine = super::super::tests::routine();
+        hub.routines
+            .change(&hub.store, |s| {
+                let mut run = new_run(&routine, Value::Null, None);
+                run.status = Status::Running;
+                s.routines.push(routine);
+                s.runs.push(run);
+                Ok(())
+            })
+            .unwrap();
+        let id = hub.routines.state.locked().runs[0].id.clone();
+        hub.routines
+            .complete(
+                &hub,
+                &id,
+                &Completion {
+                    status: Status::Succeeded,
+                    detail: None,
+                    text: Some("recovered after the disk failure".into()),
+                    streamed: None,
+                },
+                &Ran { timed_out: false, thread: None },
+            )
+            .expect("a failed archive never fails the run's completion");
+
+        hub.routines.archive_results(&hub.store, &dir).await;
+        assert!(hub.routines.state.locked().runs[0].archive_pending, "the failed write stays pending");
+        assert!(!dir.join(format!("{id}.md")).exists());
+        assert!(!hub.routines.archiving.due(&id, Instant::now()), "a failure backs off instead of retrying every tick");
+        assert_eq!(hub.routines.archiving.retries.locked().get(&id).map(|r| r.attempt), Some(1));
+        hub.routines.archive_results(&hub.store, &dir).await;
+        assert_eq!(hub.routines.archiving.retries.locked().get(&id).map(|r| r.attempt), Some(1), "still backing off");
+
+        // A host restart forgets the in-memory backoff and picks the durable flag up on its first pass.
+        let restored = Routines::default();
+        restored.restore(&hub.store).unwrap();
+        assert!(restored.run(&id).unwrap().archive_pending);
+        assert!(restored.archiving.due(&id, Instant::now()));
+        std::fs::remove_file(&blocker).unwrap();
+        restored.archive_results(&hub.store, &dir).await;
+
+        assert!(!restored.run(&id).unwrap().archive_pending, "cleared only once written");
+        assert_eq!(std::fs::read_to_string(dir.join(format!("{id}.md"))).unwrap(), "recovered after the disk failure");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn archive_backoff_grows_to_a_minute_cap() {
+        let archiving = Archiving::default();
+        assert!(archiving.due("run-1", Instant::now()));
+        let delays: Vec<u64> = (0..7).map(|_| archiving.failed("run-1").1).collect();
+        assert_eq!(delays, [1, 2, 5, 15, 60, 60, 60]);
+        assert!(!archiving.due("run-1", Instant::now()));
+        archiving.done("run-1");
+        assert!(archiving.due("run-1", Instant::now()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_died_mid_work_keeps_what_it_streamed() {
+        // The turn that "succeeds" after dying mid-work leaves a final text that says nothing
+        // (an intermediate status line, or none at all): the retained result alone can't show
+        // the run stopped early. The streamed fingerprint survives publication, so the audit
+        // can tell this from a quiet run that did nothing.
+        let hub = test_hub("partial");
+        let dir = std::env::temp_dir().join(format!("codync-archive-partial-{}", uuid::Uuid::new_v4()));
+        let routine = super::super::tests::routine();
+        hub.routines
+            .change(&hub.store, |s| {
+                let mut run = new_run(&routine, Value::Null, None);
+                run.status = Status::Running;
+                s.routines.push(routine);
+                s.runs.push(run);
+                Ok(())
+            })
+            .unwrap();
+        let id = hub.routines.state.locked().runs[0].id.clone();
+        let mut streamed = Streamed::default();
+        streamed.account("Lanzo la generación en segundo plano y, mientras tanto, actualizo el estado.");
+        hub.routines
+            .complete(
+                &hub,
+                &id,
+                &Completion { status: Status::Succeeded, detail: None, text: None, streamed: Some(streamed) },
+                &Ran { timed_out: false, thread: None },
+            )
+            .unwrap();
+        hub.routines.publish(&hub).unwrap();
+        hub.routines.archive_results(&hub.store, &dir).await;
+        let state = hub.routines.state.locked();
+        let run = &state.runs[0];
+        assert!(run.result.is_none());
+        assert!(!run.archive_pending, "no final text: nothing to archive");
+        let streamed = run.streamed.as_ref().expect("the fingerprint of what streamed stays on the row");
+        assert_eq!(streamed.segments, 1);
+        assert!(streamed.chars > 0);
+        assert!(!dir.join(format!("{id}.md")).exists(), "the fingerprint carries the trace");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_streamed_segment_survives_completion_with_or_without_prior_turns() {
+        for prior_turns in [false, true] {
+            let hub = test_hub("late-streamed");
+            let routine = super::super::tests::routine();
+            hub.routines
+                .change(&hub.store, |s| {
+                    let mut run = new_run(&routine, Value::Null, None);
+                    run.status = Status::Running;
+                    s.routines.push(routine);
+                    s.runs.push(run);
+                    Ok(())
+                })
+                .unwrap();
+            let id = hub.routines.state.locked().runs[0].id.clone();
+            let mut late = Streamed::default();
+            late.account("the last segment before the timeout");
+            hub.routines.account_streamed(&hub.store, &id, &late).unwrap();
+            let previous = prior_turns.then(|| {
+                let mut streamed = Streamed::default();
+                streamed.account("an earlier turn");
+                streamed.account("a second segment");
+                streamed
+            });
+            hub.routines
+                .complete(
+                    &hub,
+                    &id,
+                    &Completion { status: Status::Failed, detail: None, text: None, streamed: previous.clone() },
+                    &Ran { timed_out: true, thread: None },
+                )
+                .unwrap();
+            let state = hub.routines.state.locked();
+            let got = state.runs[0].streamed.as_ref().expect("fingerprint kept");
+            assert_eq!(got.segments, late.segments + previous.as_ref().map_or(0, |p| p.segments));
+            assert_eq!(got.chars, late.chars + previous.as_ref().map_or(0, |p| p.chars));
+            assert_eq!(got.tail, late.tail, "the late segment's checksum wins, not the earlier turns'");
+        }
+    }
+
+    #[test]
+    fn the_archived_result_lands_on_disk_verbatim() {
+        let dir = std::env::temp_dir().join(format!("codync-archive-{}", uuid::Uuid::new_v4()));
+        archive_result_to(&dir, "run-1", "line one\nline two\n").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("run-1.md")).unwrap(), "line one\nline two\n");
+        archive_result_to(&dir, "run-1", "second version").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("run-1.md")).unwrap(), "second version", "a retry overwrites");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn a_runs_event_stays_inside_its_guarded_trigger_data() {
@@ -429,7 +882,7 @@ mod tests {
 
     #[test]
     fn busy_run_keeps_one_pending_wake_and_interval_cadence() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let routines = Routines::default();
         let routine = super::super::tests::routine();
         routines
@@ -451,7 +904,7 @@ mod tests {
 
     #[test]
     fn a_queued_delivery_doesnt_take_the_scheduled_wake() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let routines = Routines::default();
         let routine = super::super::tests::routine();
         routines
@@ -472,7 +925,7 @@ mod tests {
 
     #[test]
     fn one_time_wake_is_not_lost_while_previous_run_is_running() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let routines = Routines::default();
         let mut routine = super::super::tests::routine();
         routine.triggers = vec![super::super::Trigger::Once { at: 60_000 }];
@@ -495,7 +948,7 @@ mod tests {
 
     #[test]
     fn a_retry_waits_for_its_time_unless_a_scheduled_fire_comes_first() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let routines = Routines::default();
         let routine = super::super::tests::routine();
         routines

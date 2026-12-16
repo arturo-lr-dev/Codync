@@ -95,6 +95,10 @@ pub struct Run {
     pub started_at: Option<i64>,
     #[serde(default)]
     report_pending: bool,
+    /// The result still waits for its durable copy in `routine-results/` (`runner.rs` writes it on a blocking
+    /// worker from the scheduler, backing off and retrying until it lands).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archive_pending: bool,
     #[serde(default)]
     result: Option<String>,
     /// How many earlier tries of the same work failed before acting (`retry.rs`).
@@ -113,6 +117,71 @@ pub struct Run {
     /// queued again by `due`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub boxed: bool,
+    /// Fingerprint of the text the agent streamed during the run. The final text alone can't
+    /// distinguish a quiet run from one cut off after its side effects (its last message may be
+    /// an intermediate status line, or the engine may return none at all); the segment count,
+    /// length and checksum of the last streamed segment make that divergence auditable
+    /// (`runner.rs` archives the final text; this covers what streamed before it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streamed: Option<Streamed>,
+}
+
+/// What a turn streamed, accounted as its text segments closed (`agent::bot::updates::end_seg`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Streamed {
+    /// Closed text segments.
+    pub segments: u32,
+    /// Their total length in characters.
+    pub chars: u64,
+    /// FNV-1a of the last segment: comparable against the chat entry it became without
+    /// keeping the text on the run row.
+    pub tail: u64,
+}
+
+impl Default for Streamed {
+    fn default() -> Self {
+        Self { segments: 0, chars: 0, tail: checksum("") }
+    }
+}
+
+impl Streamed {
+    /// Adds one closed text segment, replacing the tail checksum.
+    pub fn account(&mut self, text: &str) {
+        self.segments += 1;
+        self.chars += text.chars().count() as u64;
+        self.tail = checksum(text);
+    }
+
+    /// Adds a later turn's fingerprint of the same run (a run in the box can take several turns).
+    pub fn merge(&mut self, later: &Self) {
+        self.segments += later.segments;
+        self.chars += later.chars;
+        if later.segments > 0 {
+            self.tail = later.tail;
+        }
+    }
+}
+
+/// FNV-1a 64-bit: stable across restarts and platforms, so a run's tail checksum can be
+/// recomputed over the same text later and compared.
+fn checksum(text: &str) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// How a run ended: what the finishing turn reports, kept with the run row.
+pub struct Completion {
+    pub status: Status,
+    pub detail: Option<String>,
+    /// The turn's final text, the run's result (filtered again at completion).
+    pub text: Option<String>,
+    /// What the turn streamed, kept even when the final text is empty or says nothing.
+    pub streamed: Option<Streamed>,
 }
 
 impl Run {
@@ -139,6 +208,7 @@ pub struct Routines {
     state: Mutex<State>,
     scheduler: Mutex<Option<tokio::task::JoinHandle<()>>>,
     stopping: std::sync::atomic::AtomicBool,
+    archiving: runner::Archiving,
     /// Bumped whenever the webhook set the relay registers (`hooks()`) changes.
     hooks_rev: tokio::sync::watch::Sender<u64>,
     following: follow_up::Following,
@@ -150,6 +220,7 @@ impl Default for Routines {
             state: Mutex::default(),
             scheduler: Mutex::default(),
             stopping: std::sync::atomic::AtomicBool::default(),
+            archiving: runner::Archiving::default(),
             hooks_rev: tokio::sync::watch::channel(0).0,
             following: follow_up::Following::default(),
         }
@@ -250,7 +321,7 @@ impl Routines {
         next.runs.reverse();
         next.runs.retain(|run| {
             // A failure the user can still retry keeps its event (at most one per routine).
-            if run.status.active() || run.report_pending || run.retryable {
+            if run.status.active() || run.report_pending || run.archive_pending || run.retryable {
                 return true;
             }
             kept += 1;
@@ -515,7 +586,9 @@ fn new_run(r: &Routine, event: Value, delivery_id: Option<String>) -> Run {
         delivery_id,
         started_at: None,
         report_pending: false,
+        archive_pending: false,
         result: None,
+        streamed: None,
         attempt: 0,
         not_before: None,
         retry_at: None,
